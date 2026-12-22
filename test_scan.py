@@ -4,7 +4,7 @@
     .venv/bin/python -m unittest test_scan.py -v
 
 覆盖:
-    _add_advice   持仓感知加仓判据(5%/10% 分档 + 未持仓空串)
+    _add_advice   持仓感知风险位置提示(5%/10% 分档 + 未持仓空串)
     _parse_dist   距MA50 字符串解析与异常回退
     _load_holdings / _held_codes  净份额聚合、清仓排除、份额回退
     check_holdings  关键分支(接近支撑加仓 / 趋势偏弱止损分档)
@@ -33,10 +33,12 @@ class TestAddAdvice(unittest.TestCase):
         self.assertEqual(scan._add_advice(-5, False), "")
 
     def test_held_low(self):
-        # 距MA50 < 5% → 低位可补
+        # 距MA50 < 5% → 低位观察，不直接给加仓指令
         adv = scan._add_advice(3, True)
         self.assertIn("[低位]", adv)
-        self.assertIn("可再补", adv)
+        self.assertIn("低位观察", adv)
+        self.assertIn("持仓监控", adv)
+        self.assertNotIn("可再补", adv)
 
     def test_held_chase(self):
         # 5% <= 距MA50 < 10% → 追涨慎加
@@ -294,14 +296,24 @@ class TestCheckHoldings(unittest.TestCase):
         )
         self.assertEqual(alerts[0]["级别"], "🔴 止损")
 
-    def test_weak_volume_rebound_is_stoploss_watch(self):
-        # 趋势偏弱 + 放量 + 浅破 + 今日上涨(放量反弹回踩，非破位) → 🟠 止损观察
-        # 复现 510300 场景：现价在 MA50 下方、量比>=1.5，但今天是大涨反弹，不应喊止损
+    def test_weak_volume_rebound_is_rebound_watch(self):
+        # 趋势偏弱 + 浅破 + 今日上涨(放量反弹回踩，非破位) → 🔵 反弹观察
+        # 复现 510300 场景：现价在 MA50 下方，但今天是大涨反弹，不应喊止损
         alerts = self._run(
             [_rec("510300", shares=1000)],
             [_df_row("510300", "✗ 趋势偏弱", "-2.0%", vol=1.6, today_chg=2.9)],
         )
-        self.assertEqual(alerts[0]["级别"], "🟠 止损观察")
+        self.assertEqual(alerts[0]["级别"], "🔵 反弹观察")
+        self.assertIn("今日反弹", alerts[0]["建议"])
+
+    def test_weak_positive_above_ma50_is_not_false_breakdown(self):
+        # 状态暂弱但价格在MA50上方、当天上涨 → 不应写“刚跌破MA50”
+        alerts = self._run(
+            [_rec("560780", shares=1000)],
+            [_df_row("560780", "✗ 趋势偏弱", "+9.4%", vol=1.2, today_chg=3.4)],
+        )
+        self.assertEqual(alerts[0]["级别"], "🔵 反弹观察")
+        self.assertNotIn("跌破MA50", alerts[0]["建议"])
 
     def test_row_missing_skipped(self):
         # 持仓票不在当日扫描 df 中 → 跳过，不报错
@@ -493,6 +505,55 @@ class TestCriticalWatchEval(unittest.TestCase):
         self.assertEqual(len(scan.CRIT_CONFIRM_LABELS), 4)
 
 
+class TestWeakRepairWatchEval(unittest.TestCase):
+    """弱势修复只做可见性提示，不改变买入判据。"""
+
+    def test_short_reclaim_below_ma20_is_weak_repair(self):
+        self.assertTrue(scan.weak_repair_watch_eval(True, True, True, 1.0))
+
+    def test_requires_positive_three_day_return(self):
+        self.assertFalse(scan.weak_repair_watch_eval(True, True, True, 0.0))
+        self.assertFalse(scan.weak_repair_watch_eval(True, True, True, -1.0))
+
+    def test_does_not_label_long_term_or_ma20_reclaimed(self):
+        self.assertFalse(scan.weak_repair_watch_eval(False, True, True, 1.0))
+        self.assertFalse(scan.weak_repair_watch_eval(True, True, False, 1.0))
+
+
+class TestReboundHoldWatchEval(unittest.TestCase):
+    """强反弹持有观察只做可见性提示，不升级为买入或止损信号。"""
+
+    def test_strong_rebound_is_hold_watch(self):
+        self.assertTrue(scan.rebound_hold_watch_eval(
+            True, True, True, True, 4.0, 4.7, -3.9))
+
+    def test_rejects_deep_or_weak_rebound(self):
+        self.assertFalse(scan.rebound_hold_watch_eval(
+            True, True, True, True, 4.0, 4.7, -10.1))
+        self.assertFalse(scan.rebound_hold_watch_eval(
+            True, True, True, True, 4.0, 4.7, 0.5))
+        self.assertFalse(scan.rebound_hold_watch_eval(
+            True, True, True, True, 4.0, 1.9, -3.9))
+        self.assertFalse(scan.rebound_hold_watch_eval(
+            True, True, False, True, 4.0, 4.7, -3.9))
+
+
+class TestWeakRepairStatusOrder(unittest.TestCase):
+    def test_between_critical_and_weak(self):
+        order = scan.STATUS_ORDER
+        self.assertLess(order.index("◈ 临界观察"), order.index("↗ 弱势修复"))
+        self.assertLess(order.index("↗ 弱势修复"), order.index("✗ 趋势偏弱"))
+
+    def test_rebound_hold_watch_before_weak(self):
+        order = scan.STATUS_ORDER
+        self.assertLess(order.index("↗ 弱势修复"), order.index("↗ 反弹持有观察"))
+        self.assertLess(order.index("↗ 反弹持有观察"), order.index("✗ 趋势偏弱"))
+
+    def test_right_probe_before_normal_bull(self):
+        order = scan.STATUS_ORDER
+        self.assertLess(order.index("◇ 右侧试探"), order.index("□ 多头排列"))
+
+
 class TestCriticalWatchInStatusOrder(unittest.TestCase):
     """◈ 临界观察须已登记进状态枚举，且排在完好与偏弱之间。"""
 
@@ -528,6 +589,25 @@ class TestCriticalWatchHoldingNotStopLoss(unittest.TestCase):
         )
         levels = [a["级别"] for a in alerts]
         self.assertNotIn("🔴 止损", levels)
+
+
+class TestReboundHoldingNotStopLoss(unittest.TestCase):
+    def test_rebound_hold_watch_not_stoploss(self):
+        records = [_rec("159755", shares=1000)]
+        rows = [_df_row(
+            "159755", "↗ 反弹持有观察", "-3.9%", vol=1.67,
+            ma5turn="↑", price=0.814, ma5=0.764, ma10=0.757,
+            today_chg=4.76)]
+        df = pd.DataFrame(rows)
+        fake_path = mock.Mock()
+        fake_path.exists.return_value = True
+        with mock.patch.object(scan, "RECORDS_PATH", fake_path), \
+             mock.patch("record._load_records", return_value=records):
+            alerts = scan.check_holdings(df)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["级别"], "🔵 持有")
+        self.assertIn("强反弹", alerts[0]["建议"])
+        self.assertNotIn("止损", alerts[0]["建议"])
 
 
 class TestCache(unittest.TestCase):
@@ -575,6 +655,91 @@ class TestCache(unittest.TestCase):
 
     def test_stale_when_missing(self):
         self.assertFalse(scan.is_cache_fresh("NOPE"))
+
+
+class TestSectorHealth(unittest.TestCase):
+    """sector_health: 按板块聚合，崩塌/疲弱/健康/混沌判定。"""
+
+    def _df(self, rows):
+        # rows: [(code, status), ...]
+        return pd.DataFrame([{"代码": c, "状态": s} for c, s in rows])
+
+    def test_crash_when_weak_majority(self):
+        # 科技板块 3/4 偏弱(75% ≥ 60%) → 崩塌
+        df = self._df([
+            ("512480", "✗ 趋势偏弱"), ("515070", "✗ 趋势偏弱"),
+            ("588000", "✗ 趋势偏弱"), ("562500", "□ 多头排列"),
+        ])
+        out = scan.sector_health(df)
+        self.assertEqual(out["科技"]["verdict"], "崩塌")
+        self.assertEqual(out["科技"]["weak"], 3)
+        self.assertEqual(out["科技"]["total"], 4)
+
+    def test_weak_when_40_to_60(self):
+        # 2/4 偏弱(50%) → 疲弱(≥40% 且 <60%)
+        df = self._df([
+            ("512480", "✗ 趋势偏弱"), ("515070", "✗ 趋势偏弱"),
+            ("588000", "□ 多头排列"), ("562500", "◈ 临界观察"),
+        ])
+        out = scan.sector_health(df)
+        self.assertEqual(out["科技"]["verdict"], "疲弱")
+
+    def test_healthy_when_strong_majority(self):
+        # 金融 2/2 强势 → 健康
+        df = self._df([("512880", "◆ 趋势跟随"), ("512800", "□ 多头排列")])
+        out = scan.sector_health(df)
+        self.assertEqual(out["金融"]["verdict"], "健康")
+
+    def test_chaos_when_mixed(self):
+        # 科技 1弱/1强/2中 → 既不崩塌也不健康 → 混沌
+        df = self._df([
+            ("512480", "✗ 趋势偏弱"), ("515070", "□ 多头排列"),
+            ("588000", "◈ 临界观察"), ("562500", "◈ 临界观察"),
+        ])
+        out = scan.sector_health(df)
+        self.assertEqual(out["科技"]["verdict"], "混沌")
+
+    def test_unknown_code_skipped(self):
+        # 不在 ETF_SECTOR 的代码不计入任何板块
+        df = self._df([("999999", "✗ 趋势偏弱"), ("512880", "□ 多头排列")])
+        out = scan.sector_health(df)
+        self.assertNotIn("999999", str(out))
+        self.assertEqual(out["金融"]["total"], 1)
+
+
+class TestResonanceWarning(unittest.TestCase):
+    """resonance_warning: 单票信号踩在崩塌/疲弱板块才告警。"""
+
+    def _crashed(self):
+        # 构造科技板块崩塌的 sectors
+        df = pd.DataFrame([{"代码": c, "状态": "✗ 趋势偏弱"}
+                           for c in ("512480", "515070", "588000", "562500")])
+        return scan.sector_health(df)
+
+    def test_warns_signal_in_crashed_sector(self):
+        sectors = self._crashed()
+        warn = scan.resonance_warning("588000", "▲ 接近支撑", sectors)
+        self.assertIn("板块共振风险", warn)
+        self.assertIn("科技", warn)
+
+    def test_no_warn_when_not_signal_status(self):
+        # ✗ 趋势偏弱本身不是买入信号，不告警
+        sectors = self._crashed()
+        self.assertEqual(scan.resonance_warning("588000", "✗ 趋势偏弱", sectors), "")
+
+    def test_no_warn_for_healthy_sector(self):
+        # 金融健康 → 即使出信号也不告警
+        df = pd.DataFrame([{"代码": c, "状态": "□ 多头排列"}
+                           for c in ("512880", "512800")])
+        sectors = scan.sector_health(df)
+        self.assertEqual(scan.resonance_warning("512880", "◆ 趋势跟随", sectors), "")
+
+    def test_no_warn_for_cross_sector(self):
+        # 宽基横切类不参与共振，即便自身"崩塌"也不告警
+        df = pd.DataFrame([{"代码": c, "状态": "✗ 趋势偏弱"}
+                           for c in ("510300", "510500", "512100")])
+        sectors = scan.sector_health(df)
+        self.assertEqual(scan.resonance_warning("510300", "◆ 趋势跟随", sectors), "")
 
 
 if __name__ == "__main__":

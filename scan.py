@@ -70,6 +70,7 @@ OTC_FUND = {
     "159915": ("004744", "易方达创业板ETF联接C"),
     "588000": ("011613", "华夏科创50ETF联接C"),
     "512480": ("007301", "国联安半导体ETF联接C"),
+    "560780": ("020640", "广发中证半导体材料设备ETF发起式联接C"),
     "159995": ("008888", "华夏半导体芯片ETF联接C"),
     "515880": ("007818", "国泰通信设备ETF联接C"),
     "515050": ("008087", "华夏5G通信ETF联接C"),
@@ -97,8 +98,10 @@ OTC_FUND = {
     "512620": ("010770", "天弘中证农业主题ETF联接C"),
     "562500": ("018345", "华夏中证机器人ETF联接C"),
     "159566": ("021034", "易方达国证新能源电池ETF联接发起式C"),
+    "159755": ("013180", "广发国证新能源车电池ETF发起联接C"),
     "562550": ("018735", "华夏中证绿色电力ETF发起式联接C"),
     "159326": ("025857", "华夏中证电网设备主题ETF发起式联接C"),
+    "515220": ("008280", "国泰中证煤炭ETF联接C"),
 }
 
 # 联接基金代码 → ETF代码 反向映射
@@ -145,6 +148,7 @@ FUND_TO_ETF.update({
     "010769": "512620",  # 天弘中证农业主题ETF联接A
     "018344": "562500",  # 华夏中证机器人ETF联接A
     "021033": "159566",  # 易方达国证新能源电池ETF联接发起式A
+    "013179": "159755",  # 广发国证新能源车电池ETF发起联接A
     "018734": "562550",  # 华夏中证绿色电力ETF发起式联接A
     "025856": "159326",  # 华夏中证电网设备主题ETF发起式联接A
 })
@@ -171,6 +175,7 @@ ETF_BUCKETS = {
     # 主题对、但优先级略低，适合观察轮动和升级
     "watch": [
         ("512100", "中证1000ETF"),
+        ("560780", "半导设备ETF"),
         ("159915", "创业板ETF"),
         ("515880", "通信ETF"),
         ("562800", "稀有金属ETF"),
@@ -182,8 +187,10 @@ ETF_BUCKETS = {
         ("159611", "电力ETF"),
         ("562550", "绿电ETF"),
         ("159566", "储能电池ETF"),
+        ("159755", "新能源车电池ETF"),
         ("512620", "农业ETF"),
         ("159869", "动漫游戏ETF"),
+        ("515220", "煤炭ETF"),
     ],
     # 不按波段主逻辑处理，单列出来避免和交易池混用
     "dca": [
@@ -202,6 +209,40 @@ ETF_TO_BUCKET = {
     for bucket, items in ETF_BUCKETS.items()
     for code, _ in items
 }
+
+# ===== 板块归属表 =====
+# ETF代码 → 板块。用于"板块健康度"和"板块共振"判断：单票技术信号再好，
+# 若同板块整体崩塌，多为系统性下跌，单票支撑会被反复击穿(科创50@7-22即此例)。
+# 宽基(横切各行业)与红利低波(横切高分红股)单列，不参与板块共振判断。
+ETF_SECTOR = {
+    # 科技(半导体/AI/科创板/创业板高度联动，传媒近年跟随AI)
+    "512480": "科技", "560780": "科技", "515070": "科技", "515880": "科技", "588000": "科技",
+    "159915": "科技", "513180": "科技", "562500": "科技", "159869": "科技",
+    "512980": "科技",
+    # 新能源/绿色电力(锂电/电力/绿电/电网/储能联动)
+    "516160": "新能源", "159611": "新能源", "562550": "新能源",
+    "159326": "新能源", "159566": "新能源", "159755": "新能源",
+    # 周期/资源(有色/稀有金属/黄金/汽车/煤炭)
+    "512400": "周期", "562800": "周期", "517520": "周期", "516110": "周期",
+    "515220": "周期",
+    # 医药
+    "512010": "医药",
+    # 金融(证券/银行)
+    "512880": "金融", "512800": "金融",
+    # 军工
+    "512660": "军工",
+    # 农业
+    "512620": "农业",
+    # 宽基(不参与板块共振)
+    "510300": "宽基", "510500": "宽基", "512100": "宽基",
+    # 红利低波(不参与板块共振)
+    "512890": "红利",
+}
+# 不参与"板块共振"判断的板块(横切类，无单一行业共振意义)
+SECTOR_EXCLUDE_RESONANCE = {"宽基", "红利"}
+# 板块健康度阈值：偏弱(✗)占比 ≥ 崩塌线判定崩塌，≥ 疲弱线判定疲弱
+SECTOR_CRASH_RATIO = 0.60
+SECTOR_WEAK_RATIO = 0.40
 
 
 def get_cache_path(symbol: str) -> Path:
@@ -249,12 +290,18 @@ def _print_bucket_overview(df: pd.DataFrame):
         group = df[df["池子key"] == bucket]
         if group.empty:
             continue
-        buy_n = int(group["状态"].isin(["★ 低位确认", "◆ 趋势跟随", "◇ 转强初期"]).sum())
+        buy_n = int(group["状态"].isin(["★ 低位确认", "◆ 趋势跟随", "◇ 转强初期", "◇ 右侧试探"]).sum())
         strong_n = int(group["状态"].isin(["★ 低位确认", "◆ 趋势跟随", "◇ 转强初期", "□ 多头排列", "- 趋势完好"]).sum())
         crit_n = int((group["状态"] == "◈ 临界观察").sum())
+        repair_n = int((group["状态"] == "↗ 弱势修复").sum())
+        rebound_n = int((group["状态"] == "↗ 反弹持有观察").sum())
+        probe_n = int((group["状态"] == "◇ 右侧试探").sum())
         weak_n = int((group["状态"] == "✗ 趋势偏弱").sum())
         crit_str = f"  临界{crit_n}" if crit_n else ""
-        print(f"  {ETF_BUCKET_LABELS.get(bucket, bucket)}: {len(group)}只  可参与{buy_n}  走强/完好{strong_n}{crit_str}  偏弱{weak_n}")
+        repair_str = f"  修复{repair_n}" if repair_n else ""
+        rebound_str = f"  反弹观察{rebound_n}" if rebound_n else ""
+        probe_str = f"  右侧试探{probe_n}" if probe_n else ""
+        print(f"  {ETF_BUCKET_LABELS.get(bucket, bucket)}: {len(group)}只  可参与{buy_n}  走强/完好{strong_n}{probe_str}{crit_str}{repair_str}{rebound_str}  偏弱{weak_n}")
     print()
 
 
@@ -509,6 +556,37 @@ def critical_watch_eval(gate_ok: bool, ma_aligned: bool, ma5_up: bool,
     return is_crit, (miss[0] if is_crit else "")
 
 
+def weak_repair_watch_eval(not_above_long: bool, short_reclaim: bool,
+                           below_ma20: bool, return_3d_pct: float) -> bool:
+    """弱势修复可见性标签，不是买入信号。
+
+    只提示仍处于长期弱势、但短线站回MA5/MA10且近3日收盘上涨的标的；
+    低于MA20是刻意保留的边界，避免把已经转强的票重复标成修复观察。
+    """
+    return not_above_long and short_reclaim and below_ma20 and return_3d_pct > 0
+
+
+def rebound_hold_watch_eval(not_above_long: bool, short_reclaim: bool,
+                            above_ma20: bool, ma5_up: bool,
+                            return_3d_pct: float, today_chg_pct: float,
+                            dist_ma50_pct: float) -> bool:
+    """强反弹持有观察标签，不是买入或止损信号。
+
+    这类票已经越过MA20，但仍未站上MA50/MA100；只在短均线修复、
+    近3日上涨且当日明显上涨时展示，避免把普通弱势反弹误报为修复。
+    """
+    return (
+        not_above_long
+        and short_reclaim
+        and above_ma20
+        and ma5_up
+        and return_3d_pct > 0
+        and today_chg_pct >= 2.0
+        and dist_ma50_pct < 0
+        and dist_ma50_pct >= -10.0
+    )
+
+
 def analyze(symbol: str, name: str, as_of_date: str = None,
             skip_cache: bool = False, morning: bool = False) -> dict:
     """计算均线信号。as_of_date='2026-05-14' 时只用该日及之前的数据。"""
@@ -582,6 +660,10 @@ def analyze(symbol: str, name: str, as_of_date: str = None,
             )
         )
         dist_ma50_pct = round((c - m50) / m50 * 100, 2)
+        return_3d_pct = (c / close.iloc[-4] - 1) * 100 if len(close) >= 4 else 0
+        today_chg_pct = (
+            (c / close.iloc[-2] - 1) * 100 if len(close) >= 2 and close.iloc[-2] > 0 else 0
+        )
 
         # ========== 数据校验 ==========
         if abs(c - m5) / m5 > 0.3:
@@ -705,6 +787,17 @@ def analyze(symbol: str, name: str, as_of_date: str = None,
         )
         critical_watch, crit_miss = critical_watch_eval(
             crit_gate, m5 > m10 > m20, ma5_up, ma20_up, reversal_volume_ok)
+        weak_repair_watch = weak_repair_watch_eval(
+            not above_long, c > m5 and c > m10, c < m20, return_3d_pct)
+        rebound_hold_watch = rebound_hold_watch_eval(
+            not_above_long=not above_long,
+            short_reclaim=c > m5 and c > m10,
+            above_ma20=c >= m20,
+            ma5_up=ma5_up,
+            return_3d_pct=return_3d_pct,
+            today_chg_pct=today_chg_pct,
+            dist_ma50_pct=dist_ma50_pct,
+        )
 
         # □ 多头排列的入场条件：结构低位 + 温和放量 + 拐头向上 + 近期贴过MA50
         # 用来把"从下往上翻越型多头"和"高位脉冲加速型多头"分开，前者可先买一点
@@ -727,12 +820,18 @@ def analyze(symbol: str, name: str, as_of_date: str = None,
             status = "- 趋势完好"
         elif near_support:
             status = "▲ 接近支撑"
+        elif bull_entry_ok:
+            status = "◇ 右侧试探"
         elif bull_align:
             status = "□ 多头排列"
         elif above_long:
             status = "- 趋势完好"
         elif critical_watch:
             status = "◈ 临界观察"
+        elif weak_repair_watch:
+            status = "↗ 弱势修复"
+        elif rebound_hold_watch:
+            status = "↗ 反弹持有观察"
         else:
             status = "✗ 趋势偏弱"
 
@@ -751,6 +850,20 @@ def analyze(symbol: str, name: str, as_of_date: str = None,
                     probe = f"◆ 安全垫{safety}%"
                 else:
                     probe = f"◇ 待验证 安全垫{safety}%"
+
+        # 支撑评级：把"▲ 接近支撑"的三档细分显式化，防止裸 ▲ 被当成加仓点。
+        # ◆ 已回踩验证：MA50上行+MA100托底+缩量+已回踩，实盘验证过是最强档
+        # ◇ 待验证：门槛过但未回踩，观望
+        # ⚠ 未验证：门槛未过(如MA50下行/极端量能/结构未理顺)，历史实盘为亏损模式
+        if status == "▲ 接近支撑":
+            if probe.startswith("◆"):
+                support_grade = "◆ 已回踩验证"
+            elif probe.startswith("◇"):
+                support_grade = "◇ 待验证"
+            else:
+                support_grade = "⚠ 未验证 · 不建议入场"
+        else:
+            support_grade = ""
 
         # ========== 买入信号可信度评估 ==========
         assess = ""
@@ -836,15 +949,14 @@ def analyze(symbol: str, name: str, as_of_date: str = None,
             "MA5拐头": "↑" if ma5_up else "↓",
             "状态": status,
             "试探": probe,
+            "支撑评级": support_grade,
             "突破": breakout,
             "多头入场": "是" if bull_entry_ok else "",
             "临界原因": crit_miss if status == "◈ 临界观察" else "",
         }
         # 今日涨跌幅(现价 vs 昨收)——任何模式都产出，供持仓判断区分放量上涨/下跌
         if len(close) >= 2:
-            _prev_close = close.iloc[-2]
-            if _prev_close > 0:
-                result["今日涨跌"] = round((c - _prev_close) / _prev_close * 100, 2)
+            result["今日涨跌"] = round(today_chg_pct, 2)
         if assess:
             result["信号评估"] = assess
             result["风险等级"] = risk_tier
@@ -872,12 +984,75 @@ def analyze(symbol: str, name: str, as_of_date: str = None,
 
 
 STATUS_ORDER = [
-    "★ 低位确认", "◆ 趋势跟随", "◇ 转强初期",
-    "▲ 接近支撑", "□ 多头排列", "- 趋势完好", "◈ 临界观察", "✗ 趋势偏弱",
+    "★ 低位确认", "◆ 趋势跟随", "◇ 转强初期", "◇ 右侧试探",
+    "▲ 接近支撑", "□ 多头排列", "- 趋势完好", "◈ 临界观察", "↗ 弱势修复", "↗ 反弹持有观察", "✗ 趋势偏弱",
 ]
 
 # 状态优先级（数字越小越好）
 _STATUS_RANK = {s: i for i, s in enumerate(STATUS_ORDER)}
+
+
+def sector_health(df) -> dict:
+    """按板块聚合健康度(纯函数，便于单测)。
+
+    输入 scan 结果 df(需含 '代码' 与 '状态' 列)，输出:
+      { 板块名: {"total": n, "weak": w, "counts": {状态: 数量},
+                 "weak_ratio": r, "verdict": "崩塌"|"疲弱"|"健康"|"混沌"} }
+    verdict 判定：偏弱(✗)占比 ≥ 崩塌线→崩塌，≥ 疲弱线→疲弱；
+    强势(★/◆/◇/□/-)占比 ≥ 崩塌线→健康；其余→混沌。
+    宽基/红利等横切板块也统计，但调用方按 SECTOR_EXCLUDE_RESONANCE 决定是否用于共振。
+    """
+    strong = {"★ 低位确认", "◆ 趋势跟随", "◇ 转强初期", "□ 多头排列", "- 趋势完好"}
+    out = {}
+    for _, row in df.iterrows():
+        sector = ETF_SECTOR.get(str(row.get("代码", "")))
+        if not sector:
+            continue
+        st = row.get("状态", "")
+        s = out.setdefault(sector, {"total": 0, "weak": 0, "strong": 0, "counts": {}})
+        s["total"] += 1
+        s["counts"][st] = s["counts"].get(st, 0) + 1
+        if st == "✗ 趋势偏弱":
+            s["weak"] += 1
+        elif st in strong:
+            s["strong"] += 1
+    for s in out.values():
+        n = s["total"] or 1
+        s["weak_ratio"] = s["weak"] / n
+        strong_ratio = s["strong"] / n
+        if s["weak_ratio"] >= SECTOR_CRASH_RATIO:
+            s["verdict"] = "崩塌"
+        elif s["weak_ratio"] >= SECTOR_WEAK_RATIO:
+            s["verdict"] = "疲弱"
+        elif strong_ratio >= SECTOR_CRASH_RATIO:
+            s["verdict"] = "健康"
+        else:
+            s["verdict"] = "混沌"
+    return out
+
+
+# 会触发"板块共振风险"提示的单票买入信号(信号越好，越需要警惕板块系统性下跌)
+_RESONANCE_SIGNAL_STATUSES = {"★ 低位确认", "◆ 趋势跟随", "◇ 转强初期", "◇ 右侧试探", "▲ 接近支撑"}
+
+
+def resonance_warning(code: str, status: str, sectors: dict) -> str:
+    """单票出买入信号但同板块崩塌/疲弱时，返回共振风险提示串；否则空串。
+
+    ▲ 接近支撑只有在带 probe(◆/◇)时才算"信号"，此处由调用方保证只对信号行调用。
+    宽基/红利等横切板块不参与(SECTOR_EXCLUDE_RESONANCE)。
+    """
+    if status not in _RESONANCE_SIGNAL_STATUSES:
+        return ""
+    sector = ETF_SECTOR.get(str(code))
+    if not sector or sector in SECTOR_EXCLUDE_RESONANCE:
+        return ""
+    info = sectors.get(sector)
+    if not info or info["verdict"] not in ("崩塌", "疲弱"):
+        return ""
+    return (f"⚠ 板块共振风险：{sector}板块 {info['weak']}/{info['total']} 在✗"
+            f"（{info['verdict']}），单票信号可能失效，建议降级观察")
+
+
 
 RECORDS_PATH = Path(__file__).parent / "logs" / "trade_records.json"
 DCA_RECORDS_PATH = Path(__file__).parent / "logs" / "dca_records.json"
@@ -954,14 +1129,15 @@ def _held_codes() -> set:
 
 
 def _add_advice(dist_val: float, held: bool) -> str:
-    """已持仓时的加仓判据(以距MA50位置为主，5%/10% 分档)。
+    """已持仓时的风险位置提示(以距MA50位置为主，5%/10% 分档)。
 
     未持仓返回空串(走各分组原有建仓文案)；阈值与 check_holdings 的 tier 一致。
+    这里只做位置分档，不直接给加仓指令；具体操作看持仓监控的级别。
     """
     if not held:
         return ""
     if dist_val < 5:
-        return "已持有·回踩低位可再补一点 [低位]"
+        return "已持有·靠近MA50支撑，低位观察；是否补仓看持仓监控 [低位]"
     if dist_val < 10:
         return "已持有·位置偏高，追涨慎加，持有为主 [追涨]"
     return "已持有·高位不建议再加，持有为主 [高位博弈]"
@@ -1140,6 +1316,20 @@ def check_holdings(df: pd.DataFrame) -> list:
                     "距MA50": dist_str,
                     "建议": f"位置转弱但{why}，先持有观察；放量破位或跌破成本线再止损",
                 })
+            elif today_chg > 0 and not vol_breakdown:
+                # 当日上涨且没有放量下跌，不应继续用“止损观察”描述反弹。
+                # 即使中期仍低于MA50，也只是结构未修复的反弹观察；止损闸门
+                # 仍保留在上面的 confirmed_breakdown 分支，不改变硬止损判据。
+                if dist_val < 0:
+                    advice = "今日反弹但中期结构仍弱，先持有观察；等待站回MA50/MA20确认修复"
+                else:
+                    advice = "今日上涨且未确认破位，先持有观察；等待MA5/MA20继续确认"
+                alerts.append({
+                    "基金": fund, "ETF": name, "级别": "🔵 反弹观察",
+                    "信号变化": f"{buy_status} → {cur_status}",
+                    "距MA50": dist_str,
+                    "建议": advice,
+                })
             else:
                 alerts.append({
                     "基金": fund, "ETF": name, "级别": "🟠 止损观察",
@@ -1147,6 +1337,20 @@ def check_holdings(df: pd.DataFrame) -> list:
                     "距MA50": dist_str,
                     "建议": "刚跌破MA50但幅度浅且缩量，先观察；跌破关键支撑或放量下跌再止损",
                 })
+        elif cur_status == "↗ 反弹持有观察":
+            alerts.append({
+                "基金": fund, "ETF": name, "级别": "🔵 持有",
+                "信号变化": f"{buy_status} → {cur_status}",
+                "距MA50": dist_str,
+                "建议": "短线强反弹但中期尚未反转，持有观察、不追涨；等待MA20/MA50继续确认",
+            })
+        elif cur_status == "◇ 右侧试探":
+            alerts.append({
+                "基金": fund, "ETF": name, "级别": "🟡 观察",
+                "信号变化": f"{buy_status} → {cur_status}",
+                "距MA50": dist_str, "风险等级": "右侧早期",
+                "建议": "短线结构已确认，先小仓试探；不追涨，等待趋势继续确认",
+            })
         elif cur_status == "- 趋势完好":
             alerts.append({
                 "基金": fund, "ETF": name, "级别": "🟡 关注",
@@ -1166,7 +1370,7 @@ def check_holdings(df: pd.DataFrame) -> list:
                 "基金": fund, "ETF": name, "级别": "🟢 加仓",
                 "信号变化": f"{buy_status} → {cur_status}",
                 "距MA50": dist_str, "风险等级": tier,
-                "建议": f"低位确认，可以再买一点 [{tier}]",
+                "建议": f"低位确认，若仓位未满可小补 [{tier}]",
             })
         elif cur_status == "◆ 趋势跟随":
             # 技术面仍好但已脱离低位 → 持有兑现，不追高追加太多
@@ -1199,14 +1403,14 @@ def check_holdings(df: pd.DataFrame) -> list:
                     "基金": fund, "ETF": name, "级别": "🟢 加仓",
                     "信号变化": f"{buy_status} → {cur_status}",
                     "距MA50": dist_str, "风险等级": tier,
-                    "建议": f"多头排列且回踩确认，可以再买一点 [{tier}]",
+                    "建议": f"多头排列且回踩确认，若仓位未满可小补 [{tier}]",
                 })
             elif dist_val <= 6 and ma5_up_row and 0.85 <= vol_ratio <= 2.0:
                 alerts.append({
                     "基金": fund, "ETF": name, "级别": "🔵 持有",
                     "信号变化": f"{buy_status} → {cur_status}",
                     "距MA50": dist_str, "风险等级": tier,
-                    "建议": f"多头排列但未回踩MA50，持有为主，等回踩再补 [{tier}]",
+                    "建议": f"多头排列但未回踩MA50，持有为主，等回踩确认再评估 [{tier}]",
                 })
             else:
                 alerts.append({
@@ -1226,14 +1430,14 @@ def check_holdings(df: pd.DataFrame) -> list:
                     "基金": fund, "ETF": name, "级别": "🟢 加仓",
                     "信号变化": f"{buy_status} → {cur_status}",
                     "距MA50": dist_str, "风险等级": "低位",
-                    "建议": "支撑位缩量回踩(量比<1且价回踩MA5)，可以再买一点 [低位]",
+                    "建议": "支撑位缩量回踩(量比<1且价回踩MA5)，若仓位未满可小补 [低位]",
                 })
             else:
                 alerts.append({
                     "基金": fund, "ETF": name, "级别": "🔵 持有",
                     "信号变化": f"{buy_status} → {cur_status}",
                     "距MA50": dist_str,
-                    "建议": "接近支撑但未现缩量回踩，持有观望，等缩量回踩MA5再补",
+                    "建议": "接近支撑但未现缩量回踩，持有观望，等确认后再评估",
                 })
         else:
             # ▲ 接近支撑(MA5↓) — 回调未企稳，持有观望
@@ -1517,7 +1721,7 @@ def main():
     df = pd.DataFrame(results)
     df["池子key"] = df["代码"].map(ETF_TO_BUCKET).fillna("watch")
     df["池子"] = df["池子key"].map(ETF_BUCKET_LABELS).fillna("主题观察池")
-    actionable_statuses = {"★ 低位确认", "◆ 趋势跟随", "◇ 转强初期", "▲ 接近支撑"}
+    actionable_statuses = {"★ 低位确认", "◆ 趋势跟随", "◇ 转强初期", "◇ 右侧试探", "▲ 接近支撑"}
     if args.llm:
         # 买入候选 + 当前持仓 都送 agent：持仓票无论当前状态如何都要拿到综合判断
         _held_for_llm = _held_codes()
@@ -1555,7 +1759,7 @@ def main():
 
     # 分组输出
     displayed = set()
-    detail_statuses = ("★ 低位确认", "◆ 趋势跟随", "◇ 转强初期")
+    detail_statuses = ("★ 低位确认", "◆ 趋势跟随", "◇ 转强初期", "◇ 右侧试探")
     llm_statuses = (*detail_statuses, "▲ 接近支撑")
     for status_label in STATUS_ORDER:
         group = df[df["状态"] == status_label]
@@ -1606,10 +1810,52 @@ def main():
     probe_str = f"  ◆试探: {probe_count}" if probe_count > 0 else ""
     breakout_str = f"  ⬆突破: {breakout_count}" if breakout_count > 0 else ""
     crit_str = f"  ◈临界: {counts['◈ 临界观察']}" if counts['◈ 临界观察'] > 0 else ""
+    repair_str = f"  ↗修复: {counts['↗ 弱势修复']}" if counts['↗ 弱势修复'] > 0 else ""
+    rebound_str = f"  ↗反弹观察: {counts['↗ 反弹持有观察']}" if counts['↗ 反弹持有观察'] > 0 else ""
+    probe_status_str = f"  ◇右侧试探: {counts['◇ 右侧试探']}" if counts['◇ 右侧试探'] > 0 else ""
     print(f"  ★低位: {counts['★ 低位确认']}  ◆跟随: {counts['◆ 趋势跟随']}  ◇转强: {counts['◇ 转强初期']}  "
           f"▲支撑: {counts['▲ 接近支撑']}  "
-          f"□多头: {counts['□ 多头排列']}{crit_str}{probe_str}{breakout_str}")
+          f"□多头: {counts['□ 多头排列']}{probe_status_str}{crit_str}{repair_str}{rebound_str}{probe_str}{breakout_str}")
     print()
+
+    # ===== 板块健康度快照 =====
+    # 每只 ETF 独立评估看不到"同板块集体崩塌"这一系统性风险(科创50@7-22即此坑)。
+    # 这里按板块聚合，把"板块整体是否已断腿"摆到明面。宽基/红利横切类仅参考。
+    _verdict_icon = {"崩塌": "⚠", "疲弱": "⚠", "健康": "✅", "混沌": "～"}
+    sectors_all = sector_health(df)
+    if sectors_all:
+        print(f"{'='*60}")
+        print(f"  🌐 板块健康度快照")
+        print(f"{'='*60}")
+        # 先崩塌/疲弱，再混沌，最后健康；同档按偏弱占比降序
+        _verdict_rank = {"崩塌": 0, "疲弱": 1, "混沌": 2, "健康": 3}
+        for sector, info in sorted(
+                sectors_all.items(),
+                key=lambda kv: (_verdict_rank.get(kv[1]["verdict"], 9), -kv[1]["weak_ratio"])):
+            cross = " (横切,不参与共振)" if sector in SECTOR_EXCLUDE_RESONANCE else ""
+            icon = _verdict_icon.get(info["verdict"], "")
+            print(f"  {sector:<4}({info['total']}只)  强{info['strong']}  弱{info['weak']}  "
+                  f"{icon} 板块{info['verdict']}{cross}")
+        print()
+
+    # ===== 板块共振警报 =====
+    # 单票出买入信号，但同板块已崩塌/疲弱 → 系统性下跌中，单票支撑易被击穿。
+    # ▲ 接近支撑仅在带 probe(◆/◇ 试探)时才算信号，裸▲已在支撑评级里降级过，不重复告警。
+    resonance_lines = []
+    for _, row in df.iterrows():
+        st = row.get("状态", "")
+        if st == "▲ 接近支撑" and not str(row.get("试探", "")):
+            continue
+        warn = resonance_warning(str(row.get("代码", "")), st, sectors_all)
+        if warn:
+            resonance_lines.append(f"  {st}  {row.get('名称', '')}({row.get('代码','')})\n     {warn}")
+    if resonance_lines:
+        print(f"{'='*60}")
+        print(f"  🚨 板块共振警报 ({len(resonance_lines)} 只信号踩在崩塌板块)")
+        print(f"{'='*60}")
+        for line in resonance_lines:
+            print(line)
+        print()
 
     # ===== 早盘概览 =====
     if args.morning and "早盘涨跌" in df.columns:
@@ -1711,10 +1957,13 @@ def notify_feishu(df: pd.DataFrame, counts: dict,
                     f"**★ 低位 {counts['★ 低位确认']}**  |  "
                     f"◆ 跟随 {counts['◆ 趋势跟随']}  |  "
                     f"◇ 转强 {counts['◇ 转强初期']}  |  "
+                    f"◇ 右侧试探 {counts['◇ 右侧试探']}  |  "
                     f"▲ 支撑 {counts['▲ 接近支撑']}  |  "
                     f"□ 多头 {counts['□ 多头排列']}  |  "
                     f"- 完好 {counts['- 趋势完好']}  |  "
                     f"◈ 临界 {counts['◈ 临界观察']}  |  "
+                    f"↗ 修复 {counts['↗ 弱势修复']}  |  "
+                    f"↗ 反弹观察 {counts['↗ 反弹持有观察']}  |  "
                     f"✗ 偏弱 {counts['✗ 趋势偏弱']}\n"
                     f"扫描 {total} 只，成功 {ok}，异常 {total - ok}"
                 ),
@@ -1726,18 +1975,56 @@ def notify_feishu(df: pd.DataFrame, counts: dict,
                 group = df[df["池子key"] == bucket]
                 if group.empty:
                     continue
-                buy_n = int(group["状态"].isin(["★ 低位确认", "◆ 趋势跟随", "◇ 转强初期"]).sum())
+                buy_n = int(group["状态"].isin(["★ 低位确认", "◆ 趋势跟随", "◇ 转强初期", "◇ 右侧试探"]).sum())
                 strong_n = int(group["状态"].isin(["★ 低位确认", "◆ 趋势跟随", "◇ 转强初期", "□ 多头排列", "- 趋势完好"]).sum())
                 crit_n = int((group["状态"] == "◈ 临界观察").sum())
+                repair_n = int((group["状态"] == "↗ 弱势修复").sum())
+                rebound_n = int((group["状态"] == "↗ 反弹持有观察").sum())
                 weak_n = int((group["状态"] == "✗ 趋势偏弱").sum())
                 crit_str = f"  临界{crit_n}" if crit_n else ""
+                repair_str = f"  修复{repair_n}" if repair_n else ""
+                rebound_str = f"  反弹观察{rebound_n}" if rebound_n else ""
                 bucket_lines.append(
-                    f"{ETF_BUCKET_LABELS.get(bucket, bucket)}：{len(group)}只  可参与{buy_n}  走强/完好{strong_n}{crit_str}  偏弱{weak_n}"
+                    f"{ETF_BUCKET_LABELS.get(bucket, bucket)}：{len(group)}只  可参与{buy_n}  走强/完好{strong_n}{crit_str}{repair_str}{rebound_str}  偏弱{weak_n}"
                 )
             elements.append({
                 "tag": "div",
                 "text": {"tag": "lark_md", "content": "\n".join(bucket_lines)},
             })
+
+        # 板块健康度快照：把"同板块集体崩塌"这一系统性风险摆到明面
+        _fs_sectors = sector_health(df)
+        if _fs_sectors:
+            _fs_icon = {"崩塌": "⚠", "疲弱": "⚠", "健康": "✅", "混沌": "～"}
+            _fs_rank = {"崩塌": 0, "疲弱": 1, "混沌": 2, "健康": 3}
+            sec_lines = ["**🌐 板块健康度**"]
+            for sector, info in sorted(
+                    _fs_sectors.items(),
+                    key=lambda kv: (_fs_rank.get(kv[1]["verdict"], 9), -kv[1]["weak_ratio"])):
+                cross = "(横切)" if sector in SECTOR_EXCLUDE_RESONANCE else ""
+                icon = _fs_icon.get(info["verdict"], "")
+                sec_lines.append(
+                    f"{icon} {sector}{cross}：{info['total']}只  强{info['strong']}  弱{info['weak']}  {info['verdict']}"
+                )
+            elements.append({
+                "tag": "div",
+                "text": {"tag": "lark_md", "content": "\n".join(sec_lines)},
+            })
+
+            # 板块共振警报：单票信号踩在崩塌/疲弱板块上
+            res_lines = ["**🚨 板块共振警报**（信号踩在崩塌板块，建议降级观察）"]
+            for _, row in df.iterrows():
+                st = row.get("状态", "")
+                if st == "▲ 接近支撑" and not str(row.get("试探", "")):
+                    continue
+                warn = resonance_warning(str(row.get("代码", "")), st, _fs_sectors)
+                if warn:
+                    res_lines.append(f"{st} {row.get('名称','')}：{warn}")
+            if len(res_lines) > 1:
+                elements.append({
+                    "tag": "div",
+                    "text": {"tag": "lark_md", "content": "\n".join(res_lines)},
+                })
 
         # 买入信号详情
         buy = df[df["状态"] == "★ 低位确认"]
@@ -1849,7 +2136,11 @@ def notify_feishu(df: pd.DataFrame, counts: dict,
                         f"  观望为主{fund_str}"
                     )
                 else:
-                    lines.append(f"  {bucket_tag}{row['名称']}  距MA50 {row.get('距MA50','')}{agent_tag}{fund_str}")
+                    lines.append(
+                        f"⚠ {bucket_tag}**{row['名称']}**  距MA50 {row.get('距MA50','')}  "
+                        f"量比 {row.get('量比','')}{agent_tag}\n"
+                        f"未验证 · 历史裸▲入场为亏损模式，不建议建仓{fund_str}"
+                    )
             elements.append({
                 "tag": "div",
                 "text": {"tag": "lark_md", "content": "\n".join(lines)},
@@ -1871,7 +2162,7 @@ def notify_feishu(df: pd.DataFrame, counts: dict,
                     tier = "低位" if dist_val_row < 5 else "追涨"
                     entry_tag = f"  ◎ 可先买一点 [{tier}]"
                 elif entry_ok and held:
-                    entry_tag = "  ◎ 回踩确认，可加仓一点"
+                    entry_tag = "  ◎ 回踩确认，谨慎小补"
                 else:
                     entry_tag = ""
                 lines.append(f"□ {bucket_tag}{row['名称']}{entry_tag}{fund_str}")
@@ -1911,6 +2202,66 @@ def notify_feishu(df: pd.DataFrame, counts: dict,
                 reason = row.get("临界原因", "")
                 reason_tag = f"  {reason}" if reason else ""
                 lines.append(f"◈ {bucket_tag}{row['名称']} {row.get('距MA50','')}{reason_tag}{fund_str}")
+            elements.append({
+                "tag": "div",
+                "text": {
+                    "tag": "lark_md",
+                    "content": "\n".join(lines),
+                },
+            })
+
+        # 弱势修复摘要：只展示短线修复，不作为买入/加仓信号
+        repair = df[df["状态"] == "↗ 弱势修复"]
+        if not repair.empty:
+            lines = ["**↗ 弱势修复**（短线正在修复，但仍低于中期均线，只观察不追）"]
+            for _, row in repair.iterrows():
+                otc = OTC_FUND.get(row["代码"])
+                fund_str = f"  →  {otc[0]} {otc[1]}" if otc else ""
+                bucket_tag = f"[{row.get('池子', '')}] "
+                lines.append(
+                    f"↗ {bucket_tag}{row['名称']}  {row.get('距MA50','')}"
+                    f"  量比 {row.get('量比','')}{fund_str}"
+                )
+            elements.append({
+                "tag": "div",
+                "text": {
+                    "tag": "lark_md",
+                    "content": "\n".join(lines),
+                },
+            })
+
+        # 强反弹持有观察：避免把上涨中的修复误报成止损，不是买入信号
+        rebound = df[df["状态"] == "↗ 反弹持有观察"]
+        if not rebound.empty:
+            lines = ["**↗ 反弹持有观察**（短线强反弹但中期尚未反转，持有观察、不追涨）"]
+            for _, row in rebound.iterrows():
+                otc = OTC_FUND.get(row["代码"])
+                fund_str = f"  →  {otc[0]} {otc[1]}" if otc else ""
+                bucket_tag = f"[{row.get('池子', '')}] "
+                lines.append(
+                    f"↗ {bucket_tag}{row['名称']}  {row.get('今日涨跌', '')}"
+                    f"  距MA50 {row.get('距MA50', '')}  量比 {row.get('量比', '')}{fund_str}"
+                )
+            elements.append({
+                "tag": "div",
+                "text": {
+                    "tag": "lark_md",
+                    "content": "\n".join(lines),
+                },
+            })
+
+        # 右侧试探：结构已确认但仍只建议小仓，不等同于高确定性买点
+        probe_buy = df[df["状态"] == "◇ 右侧试探"]
+        if not probe_buy.empty:
+            lines = ["**◇ 右侧试探**（多头结构+回踩确认，先小仓试探，不追涨）"]
+            for _, row in probe_buy.iterrows():
+                otc = OTC_FUND.get(row["代码"])
+                fund_str = f"  →  {otc[0]} {otc[1]}" if otc else ""
+                bucket_tag = f"[{row.get('池子', '')}] "
+                lines.append(
+                    f"◇ {bucket_tag}{row['名称']}  距MA50 {row.get('距MA50', '')}"
+                    f"  量比 {row.get('量比', '')}{fund_str}"
+                )
             elements.append({
                 "tag": "div",
                 "text": {

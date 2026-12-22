@@ -114,6 +114,7 @@ def compute_status(df):
     elif trend_follow_ready or early_reversal_follow or early_bull_follow: status = "◆ 趋势跟随"
     elif learning_signal: status = "◇ 转强初期"
     elif near_support: status = "▲ 接近支撑"
+    elif bull_entry_ok: status = "◇ 右侧试探"
     elif bull_align: status = "□ 多头排列"
     elif above_long: status = "- 趋势完好"
     else: status = "✗ 趋势偏弱"

@@ -37,7 +37,7 @@ from scan import ETF_POOL, _STATUS_RANK, get_cache_path  # noqa: E402
 from backtest_strategy import analyze_hist, _dist_value  # noqa: E402
 
 WEAK_STATUS = "✗ 趋势偏弱"
-BUY_WEIGHTS = {"★ 低位确认": 1.0, "◆ 趋势跟随": 0.5, "◇ 转强初期": 0.25}
+BUY_WEIGHTS = {"★ 低位确认": 1.0, "◆ 趋势跟随": 0.5, "◇ 转强初期": 0.25, "◇ 右侧试探": 0.25}
 TP_STATUSES = {"◆ 趋势跟随", "□ 多头排列", "- 趋势完好", "▲ 接近支撑"}
 
 # ---- 成本 / C组合 参数（可调）----

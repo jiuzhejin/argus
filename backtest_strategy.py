@@ -14,11 +14,12 @@ OUT_DIR = LOG_DIR / "strategy_backtest"
 BUY_STATUS = "★ 低位确认"
 FOLLOW_STATUS = "◆ 趋势跟随"
 LEARN_STATUS = "◇ 转强初期"
+PROBE_STATUS = "◇ 右侧试探"
 WEAK_STATUS = "✗ 趋势偏弱"
 TP_STATUSES = {"◆ 趋势跟随", "□ 多头排列", "- 趋势完好", "▲ 接近支撑"}
 # 当前 scan.py 新增了“转强初期”，但它不是确认型买点。
 # 回测里给它更小的权重，只用于估算“先买一点看看”的收益弹性。
-BUY_WEIGHTS = {BUY_STATUS: 1.0, FOLLOW_STATUS: 0.5, LEARN_STATUS: 0.25}
+BUY_WEIGHTS = {BUY_STATUS: 1.0, FOLLOW_STATUS: 0.5, LEARN_STATUS: 0.25, PROBE_STATUS: 0.25}
 
 
 def load_scan_dates() -> list[str]:
@@ -47,6 +48,29 @@ def _dist_value(dist: str) -> float:
         return float(str(dist).replace("%", "").replace("+", ""))
     except (TypeError, ValueError):
         return 0.0
+
+
+def weak_repair_watch_eval(not_above_long: bool, short_reclaim: bool,
+                           below_ma20: bool, return_3d_pct: float) -> bool:
+    """与实盘同源的弱势修复可见性判定，不是买入信号。"""
+    return not_above_long and short_reclaim and below_ma20 and return_3d_pct > 0
+
+
+def rebound_hold_watch_eval(not_above_long: bool, short_reclaim: bool,
+                            above_ma20: bool, ma5_up: bool,
+                            return_3d_pct: float, today_chg_pct: float,
+                            dist_ma50_pct: float) -> bool:
+    """与实盘同源的强反弹持有观察标签，不是买入信号。"""
+    return (
+        not_above_long
+        and short_reclaim
+        and above_ma20
+        and ma5_up
+        and return_3d_pct > 0
+        and today_chg_pct >= 2.0
+        and dist_ma50_pct < 0
+        and dist_ma50_pct >= -10.0
+    )
 
 
 def is_take_profit_watch(row: dict) -> bool:
@@ -129,6 +153,10 @@ def analyze_hist(symbol: str, name: str, as_of_date: str) -> dict:
     ma20_up = ma20.iloc[-1] > ma20.iloc[-2] and ma20.iloc[-2] > ma20.iloc[-3]
     vol_ratio = round(vol / va20, 2) if pd.notna(va20) and va20 > 0 else 0
     dist_ma50_pct = round((c - m50) / m50 * 100, 2)
+    return_3d_pct = (c / close.iloc[-4] - 1) * 100 if len(close) >= 4 else 0
+    today_chg_pct = (
+        (c / close.iloc[-2] - 1) * 100 if len(close) >= 2 and close.iloc[-2] > 0 else 0
+    )
 
     if abs(c - m5) / m5 > 0.3:
         return {"代码": symbol, "名称": name, "状态": "⚠ 数据异常(价格偏离MA5超30%)"}
@@ -224,6 +252,24 @@ def analyze_hist(symbol: str, name: str, as_of_date: str) -> dict:
         and c >= m50 * 0.94
     )
     near_support = above_long and dist_ma50_pct <= 5.0 and c < m20
+    bull_entry_ok = (
+        bull_align
+        and dist_ma50_pct <= 3.0
+        and 0.85 <= vol_ratio <= 1.9
+        and ma5_up
+        and support_tested
+    )
+    weak_repair_watch = weak_repair_watch_eval(
+        not above_long, c > m5 and c > m10, c < m20, return_3d_pct)
+    rebound_hold_watch = rebound_hold_watch_eval(
+        not_above_long=not above_long,
+        short_reclaim=c > m5 and c > m10,
+        above_ma20=c >= m20,
+        ma5_up=ma5_up,
+        return_3d_pct=return_3d_pct,
+        today_chg_pct=today_chg_pct,
+        dist_ma50_pct=dist_ma50_pct,
+    )
 
     if strict_buy:
         status = "★ 低位确认"
@@ -235,10 +281,16 @@ def analyze_hist(symbol: str, name: str, as_of_date: str) -> dict:
         status = "- 趋势完好"
     elif near_support:
         status = "▲ 接近支撑"
+    elif bull_entry_ok:
+        status = PROBE_STATUS
     elif bull_align:
         status = "□ 多头排列"
     elif above_long:
         status = "- 趋势完好"
+    elif weak_repair_watch:
+        status = "↗ 弱势修复"
+    elif rebound_hold_watch:
+        status = "↗ 反弹持有观察"
     else:
         status = "✗ 趋势偏弱"
 
@@ -255,6 +307,7 @@ def analyze_hist(symbol: str, name: str, as_of_date: str) -> dict:
         "量比": vol_ratio,
         "回踩MA50": "是" if support_tested else "否",
         "MA5拐头": "↑" if ma5_up else "↓",
+        "今日涨跌": round(today_chg_pct, 2),
         "状态": status,
     }
 
@@ -418,7 +471,7 @@ def write_report(history: pd.DataFrame, trades: pd.DataFrame) -> Path:
     lines = [
         "# Strategy Backtest",
         "",
-        "- Buy rule: current `scan.py` opens on `★ 低位确认` (1.0x), `◆ 趋势跟随` (0.5x), and `◇ 转强初期` (0.25x estimate)",
+        "- Buy rule: current `scan.py` opens on `★ 低位确认` (1.0x), `◆ 趋势跟随` (0.5x), `◇ 转强初期` (0.25x), and `◇ 右侧试探` (0.25x probe)",
         "- Exit rule: first `✗ 趋势偏弱` or first structural `take_profit` trigger",
         "- Open trades are marked to market with the latest available scan date",
         "",
